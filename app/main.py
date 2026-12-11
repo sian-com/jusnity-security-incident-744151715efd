@@ -9,10 +9,12 @@ LAB_ROLE=group_core : グループ本体側の基幹サービス（グループ�
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -107,10 +109,26 @@ class BaseHandler(BaseHTTPRequestHandler):
             return None
         return obj if isinstance(obj, dict) else None
 
+    def _is_trusted_proxy(self, peer_ip: str) -> bool:
+        try:
+            return any(info[4][0] == peer_ip for info in socket.getaddrinfo("edge", None))
+        except OSError:
+            return False
+
     def source_ip(self) -> str:
-        # edge（nginx）は X-Forwarded-For を $remote_addr で上書きして渡す
-        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        return (fwd or self.client_address[0])[:64]
+        # edge（nginx）経由の接続に限り、X-Forwarded-For の先頭 IP を検証した上で採用する
+        peer = self.client_address[0]
+        if self._is_trusted_proxy(peer):
+            fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if fwd:
+                try:
+                    return str(ipaddress.ip_address(fwd))
+                except ValueError:
+                    pass
+        try:
+            return str(ipaddress.ip_address(peer))
+        except ValueError:
+            return "invalid_ip"
 
     def bearer(self):
         auth = self.headers.get("Authorization") or ""

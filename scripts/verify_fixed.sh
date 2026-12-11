@@ -259,7 +259,7 @@ echo "=== [4] Layer 4: exact 1-to-1 audit events without secrets ==="
 code_ok="$(curl -s -o "$TMP_DIR/df101.json" -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_staff_demo_0001" "${BASE_URL}/files/DF-101")"
 code_noauth="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "${BASE_URL}/files/DF-101")"
 code_missing="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_staff_demo_0001" "${BASE_URL}/files/DF-999")"
-code_badtok="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_invalid_9999" "${BASE_URL}/files/DF-101")"
+code_badtok="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer tok_invalid_9999" -H "X-Forwarded-For: 203.0.113.99" "${BASE_URL}/files/DF-101")"
 if [[ "$code_ok/$code_noauth/$code_missing/$code_badtok" != "200/401/404/401" ]]; then
   echo "FAIL: file access statuses expected 200/401/404/401, got ${code_ok}/${code_noauth}/${code_missing}/${code_badtok}" >&2
   exit 1
@@ -269,13 +269,17 @@ if ! grep -q 'DESIGN-CONFIDENTIAL-DF101' "$TMP_DIR/df101.json"; then
   exit 1
 fi
 
+edge_ips="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$edge_cid")"
 docker compose exec -T db psql -U postgres -d lab_site -t -A \
   -c "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor, source_ip, event_kind, target_ref, decision FROM lab_audit_events WHERE event_id > ${start_max_id} ORDER BY event_id) t;" \
   > "$TMP_DIR/audit.json"
-python3 - "$TMP_DIR/audit.json" "$admin_token" <<'PY'
-import json, pathlib, sys
+python3 - "$TMP_DIR/audit.json" "$admin_token" "$edge_ips" <<'PY'
+import ipaddress, json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 admin_token = sys.argv[2]
+edge_ips = set(sys.argv[3].split())
+if not edge_ips:
+    sys.exit("FAIL: could not determine edge container IP")
 rows = json.loads(raw)
 dev = "device:sub-edge-01"
 expected = [
@@ -297,9 +301,13 @@ for i, r in enumerate(rows):
     ip = r.get("source_ip") or ""
     if not ip:
         sys.exit(f"FAIL: audit row {i} has no source_ip")
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        sys.exit(f"FAIL: audit row {i} has invalid source_ip: {ip}")
     if i < 6 and ip != "127.0.0.1":
         sys.exit(f"FAIL: internal management request row {i} should come from 127.0.0.1, got {ip}")
-    if i >= 6 and ip == "127.0.0.1":
+    if i >= 6 and (ip in edge_ips or ip == "203.0.113.99"):
         sys.exit(f"FAIL: external file request row {i} should carry the edge-side client address, got {ip}")
 for secret in ("NetAdmin-Demo-Pass-2026", "maint-0000", "wrong-password-xyz", "whatever-pass", "tok_", admin_token,
                "DESIGN-CONFIDENTIAL", "090-0000-", "OR 1=1"):
