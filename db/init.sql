@@ -1,7 +1,11 @@
 -- 教材用の架空データ（実在の企業・人物・機器とは関係ありません）
--- main：アプリ接続ロールが SUPERUSER のまま（過大権限）
+-- solution：アプリ接続ロールは SUPERUSER ではなく、必要な表・列・操作だけを許す
 
-CREATE ROLE lab_site_app LOGIN SUPERUSER PASSWORD 'lab_site_app_demo_pass';
+CREATE ROLE lab_site_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD 'lab_site_app_demo_pass';
+REVOKE ALL ON DATABASE lab_site FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_site TO lab_site_app;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_site_app;
 
 -- 公開ポータルの実績（公開してよいデータ）
 CREATE TABLE public_works (
@@ -36,7 +40,7 @@ INSERT INTO design_files VALUES
      'DESIGN-CONFIDENTIAL-DF102 照明演出の比較表（架空）');
 
 -- 境界装置（sub-edge-01）の管理アカウント
--- lab_maint は導入時の保守用アカウント。長く使われていないのに有効のまま残っている
+-- lab_maint は導入時の保守用アカウント。使われていないため無効にした
 CREATE TABLE mgmt_accounts (
     account_id    SERIAL PRIMARY KEY,
     username      TEXT UNIQUE NOT NULL,
@@ -51,7 +55,7 @@ INSERT INTO mgmt_accounts (username, password_salt, password_hash, role, is_enab
     ('lab_netadmin', '5a1c0ffee0d2a3b4c5d6e7f801234567',
      '2c7482bdcce05501573b5645c9853b531766ca97e14e6e71f38b4cdf291fbaba', 'admin', TRUE, '2026-03-30', '現任の管理者'),
     ('lab_maint', '7b2d1eaf00c3b4a5d6e7f80912345678',
-     '69093a53b2e9a14d89bd5b8f069a090420f7544f898b015cfbda68ccb2feac9c', 'admin', TRUE, '2019-03-01', '導入時の保守用（未使用）');
+     '69093a53b2e9a14d89bd5b8f069a090420f7544f898b015cfbda68ccb2feac9c', 'admin', FALSE, '2019-03-01', '導入時の保守用（未使用のため無効化）');
 
 CREATE TABLE mgmt_sessions (
     token      TEXT PRIMARY KEY,
@@ -68,7 +72,7 @@ CREATE TABLE edge_uplink_keys (
 INSERT INTO edge_uplink_keys (device, key_material) VALUES
     ('sub-edge-01', 'demo-uplink-key-0000-not-a-real-secret');
 
--- 監査記録用のテーブル（main では何も書き込まれない）
+-- 監査記録用のテーブル（アプリは追記だけができる）
 CREATE TABLE lab_audit_events (
     event_id    BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -78,3 +82,10 @@ CREATE TABLE lab_audit_events (
     target_ref  TEXT NOT NULL,
     decision    TEXT NOT NULL
 );
+
+-- 最小権限：アプリに必要な表・列・操作だけを許す（edge_uplink_keys には何も許さない）
+GRANT SELECT ON public_works, staff_tokens, design_files TO lab_site_app;
+GRANT SELECT (account_id, username, password_salt, password_hash, is_enabled) ON mgmt_accounts TO lab_site_app;
+GRANT SELECT, INSERT ON mgmt_sessions TO lab_site_app;
+GRANT INSERT (actor, source_ip, event_kind, target_ref, decision) ON lab_audit_events TO lab_site_app;
+GRANT USAGE ON SEQUENCE lab_audit_events_event_id_seq TO lab_site_app;

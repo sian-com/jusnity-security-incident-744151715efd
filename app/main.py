@@ -18,11 +18,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 ROLE = os.environ.get("LAB_ROLE", "site")
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 APP_PORT = int(os.environ.get("LAB_APP_PORT", "8000"))
 DEVICE_ID = "sub-edge-01"
 MAX_BODY = 4096
 FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 # グループ本体側だけが持つ架空の取引先台帳（子会社側から読めてはいけないデータ）
 GROUP_RECORDS = [
@@ -53,6 +54,23 @@ def db_connect():
 
 def hash_password(salt_hex: str, password: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 100_000).hex()
+
+
+def safe_ref(value, fallback: str = "invalid_value"):
+    """利用者が送った値（ユーザー名・ファイルID）を監査記録に入れる前に、安全な文字だけに限る。"""
+    if value is None:
+        return None
+    if isinstance(value, str) and SAFE_REF_RE.match(value):
+        return value
+    return fallback
+
+
+def audit(conn, actor, source_ip, event_kind: str, target_ref: str, decision: str) -> None:
+    """監査記録を1件追加する。パスワード・トークン・ファイル本文は渡さない（受け取る引数にも無い）。"""
+    conn.execute(
+        "INSERT INTO lab_audit_events (actor, source_ip, event_kind, target_ref, decision) VALUES (%s, %s, %s, %s, %s)",
+        (actor, source_ip, event_kind, target_ref, decision),
+    )
 
 
 class BaseHandler(BaseHTTPRequestHandler):
@@ -88,6 +106,11 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
         return obj if isinstance(obj, dict) else None
+
+    def source_ip(self) -> str:
+        # edge（nginx）は X-Forwarded-For を $remote_addr で上書きして渡す
+        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        return (fwd or self.client_address[0])[:64]
 
     def bearer(self):
         auth = self.headers.get("Authorization") or ""
@@ -152,20 +175,23 @@ class SiteHandler(BaseHandler):
 
     def file_get(self, file_id: str):
         tok = self.bearer()
-        staff = None
-        if tok:
-            with db_connect() as conn:
-                staff = conn.execute("SELECT staff_id FROM staff_tokens WHERE token = %s", (tok,)).fetchone()
-        if staff is None:
-            return self.send_json(401, {"detail": "authentication_required"})
-        if not FILE_ID_RE.match(file_id):
-            return self.send_json(404, {"detail": "not_found"})
+        target = "file:" + (file_id if FILE_ID_RE.match(file_id) else "invalid_value")
         with db_connect() as conn:
-            row = conn.execute(
-                "SELECT file_id, title, classification, content_text FROM design_files WHERE file_id = %s", (file_id,)
-            ).fetchone()
-        if row is None:
-            return self.send_json(404, {"detail": "not_found"})
+            staff = None
+            if tok:
+                staff = conn.execute("SELECT staff_id FROM staff_tokens WHERE token = %s", (tok,)).fetchone()
+            if staff is None:
+                audit(conn, None, self.source_ip(), "file_access", target, "denied_unauthenticated")
+                return self.send_json(401, {"detail": "authentication_required"})
+            row = None
+            if FILE_ID_RE.match(file_id):
+                row = conn.execute(
+                    "SELECT file_id, title, classification, content_text FROM design_files WHERE file_id = %s", (file_id,)
+                ).fetchone()
+            if row is None:
+                audit(conn, staff[0], self.source_ip(), "file_access", target, "denied_not_found")
+                return self.send_json(404, {"detail": "not_found"})
+            audit(conn, staff[0], self.source_ip(), "file_access", target, "allowed")
         return self.send_json(200, {"file_id": row[0], "title": row[1], "classification": row[2], "content_text": row[3]})
 
     # ---- 境界装置の管理API（教材では最小構成のため、このコンテナに同居させている）----
@@ -173,33 +199,45 @@ class SiteHandler(BaseHandler):
         body = self.read_json() or {}
         username = body.get("username")
         password = body.get("password")
-        if not isinstance(username, str) or not isinstance(password, str):
-            return self.send_json(401, {"detail": "invalid_credentials"})
+        target = "device:" + DEVICE_ID
         with db_connect() as conn:
+            if not isinstance(username, str) or not isinstance(password, str):
+                audit(conn, None, self.source_ip(), "mgmt_login", target, "denied_bad_request")
+                return self.send_json(401, {"detail": "invalid_credentials"})
+            actor = safe_ref(username, "invalid_username")
             row = conn.execute(
                 "SELECT account_id, password_salt, password_hash, is_enabled FROM mgmt_accounts WHERE username = %s",
                 (username,),
             ).fetchone()
-            if row is None or not row[3]:
+            if row is None:
+                audit(conn, actor, self.source_ip(), "mgmt_login", target, "denied_unknown_account")
+                return self.send_json(401, {"detail": "invalid_credentials"})
+            if not row[3]:
+                audit(conn, actor, self.source_ip(), "mgmt_login", target, "denied_disabled_account")
                 return self.send_json(401, {"detail": "invalid_credentials"})
             if not hmac.compare_digest(hash_password(row[1], password), row[2]):
+                audit(conn, actor, self.source_ip(), "mgmt_login", target, "denied_bad_credentials")
                 return self.send_json(401, {"detail": "invalid_credentials"})
             token = secrets.token_urlsafe(24)
             conn.execute("INSERT INTO mgmt_sessions (token, account_id) VALUES (%s, %s)", (token, row[0]))
+            audit(conn, actor, self.source_ip(), "mgmt_login", target, "allowed")
         return self.send_json(200, {"token": token, "account": username, "device": DEVICE_ID})
 
     def mgmt_status(self):
         tok = self.bearer()
-        row = None
-        if tok:
-            with db_connect() as conn:
+        target = "device:" + DEVICE_ID
+        with db_connect() as conn:
+            row = None
+            if tok:
                 row = conn.execute(
                     "SELECT a.username FROM mgmt_sessions s JOIN mgmt_accounts a ON a.account_id = s.account_id "
                     "WHERE s.token = %s AND a.is_enabled",
                     (tok,),
                 ).fetchone()
-        if row is None:
-            return self.send_json(401, {"detail": "authentication_required"})
+            if row is None:
+                audit(conn, None, self.source_ip(), "mgmt_status", target, "denied_unauthenticated")
+                return self.send_json(401, {"detail": "authentication_required"})
+            audit(conn, row[0], self.source_ip(), "mgmt_status", target, "allowed")
         return self.send_json(
             200,
             {

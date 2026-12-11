@@ -1,6 +1,6 @@
-name: jusnity-lab-d206-main
+name: jusnity-lab-d206-solution
 
-# main：脆弱な構成。すべてのサービスが同じネットワーク（既定のネットワーク）に載っている
+# solution：子会社側（site_front / site_data）とグループ本体側（group_net）のネットワークを分ける
 services:
   db:
     image: postgres:16-alpine
@@ -10,9 +10,9 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
-    # 設定漏れ：保守作業のために開けた DB ポートが閉じられていない
-    ports:
-      - "127.0.0.1:${LAB_DB_PORT:-24761}:5432"
+    # 保守用の DB ポートはホストへ公開しない
+    networks:
+      - site_data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_site"]
       interval: 2s
@@ -27,17 +27,22 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - site_front
+      - site_data
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 2s
       timeout: 3s
       retries: 20
 
-  # グループ本体側の基幹サービス。子会社と同じネットワークに置かれ、分離されていない
+  # グループ本体側の基幹サービス。子会社側のネットワークには載せない
   group_core:
     build: ./app
     environment:
       LAB_ROLE: group_core
+    networks:
+      - group_net
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 2s
@@ -51,5 +56,14 @@ services:
     depends_on:
       site_app:
         condition: service_healthy
+    networks:
+      - site_front
     ports:
       - "127.0.0.1:${LAB_PORT:-24760}:8080"
+
+networks:
+  site_front:
+  site_data:
+    internal: true
+  group_net:
+    internal: true
