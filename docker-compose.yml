@@ -1,0 +1,55 @@
+name: jusnity-lab-d206-main
+
+# main：脆弱な構成。すべてのサービスが同じネットワーク（既定のネットワーク）に載っている
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_site
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    # 設定漏れ：保守作業のために開けた DB ポートが閉じられていない
+    ports:
+      - "127.0.0.1:${LAB_DB_PORT:-24761}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_site"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  site_app:
+    build: ./app
+    environment:
+      LAB_ROLE: site
+      DATABASE_URL: postgresql://lab_site_app:lab_site_app_demo_pass@db:5432/lab_site
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # グループ本体側の基幹サービス。子会社と同じネットワークに置かれ、分離されていない
+  group_core:
+    build: ./app
+    environment:
+      LAB_ROLE: group_core
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  edge:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      site_app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LAB_PORT:-24760}:8080"
